@@ -5,9 +5,9 @@ Rock Band RB3 and Clone Hero/YARG song charts with in-plugin audio
 conversion, USB guitar, SGM and F18A support. Not affiliated with YARC or YARG; chart
 formats are read as documented by the community.
 
-![Menu](docs/images/menu.png)
-![Difficulty select](docs/images/difficulty.png)
-![Gameplay](docs/images/gameplay.png)
+![Menu](docs/images/menu.svg)
+![Difficulty select](docs/images/difficulty.svg)
+![Gameplay](docs/images/gameplay.svg)
 
 ## How to use it
 
