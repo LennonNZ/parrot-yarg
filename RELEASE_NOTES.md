@@ -1,3 +1,42 @@
+# YARG Rhythm v0.24.0
+The v0.20.0 "sound-A" audio fix, ported onto v0.23.0 (the .7z
+unpacker, difficulty select, A B Y X L guitar mapping with keypad
+0 flip, and F18A detection are all kept). The recording sounds
+much cleaner: samples were unevenly spaced, with a gap about 59
+times a second, and each list started up to six samples away from
+where the last one ended. The kernel now has a sample stream
+(command 4 in the active part): every sample exactly 333 Z80
+cycles, 176 picture slots + 4 tail slots a list, lists running
+into each other in step, so 10,749 samples a second with no gaps
+or jitter, and a slow picture can no longer hold up the sound
+(pcm_pump interleaved through render). Conversion uses a proper
+Kaiser-sinc resampler, the movie player's 256 DAC levels
+(src/pcm_table.h, tools/mkpcmtable.py), treble lift, loudness
+AGC/compressor and a look-ahead limiter (TV voicing); the mix is
+kept in 12 bits a sample in PSRAM while decoding. Songs are
+converted again once: caches are now "YPCB" at 10,749 Hz, so
+v0.21-v0.23 "YPCA" 5,950 Hz caches are ignored and reconverted.
+Songs play up to about 7:10. Super Game Module: keypad 9 in the
+menu (shown when a module is probed, fire-report bit 3) toggles
+chart drums+bass on the AY under the recording, off by default;
+the bass pitch now goes to AY registers 4/5 (was 2/3). The cache
+table moved to PSRAM (the FIR tables overflowed RAM by 2,736
+bytes; 13,124 bytes free now), and the 7z unpacker's LZMA probs
+moved to the PCM area so they don't clash with its history page
+cache in file_buf. Simulator --headless --strict, Craig's
+TBRB 1.7z (A Hard Day's Night) on a fresh card: listed,
+unpacked once, difficulty menu Easy 173 / Medium 435 / Hard 614
+/ Expert 889, Hard converted (38.7 s console time, cache
+1,623,088 samples = 151.0 s), played to DONE 0/614 with no
+input; scripted Hard hits PERFECT/combo 45, score 51,328 by
+44 s of song. Old YPCA/5950 cache rejected and reconverted to
+YPCB/10749. Love Me Not RB3: difficulty menu, Easy converted
+and played. Kernel list check 0 truncating on all runs; no
+sample list run again. Audio (sim wav): peak 0.185, RMS 0.037,
+no clipping, no silent seconds. Video + screenshots in
+screenshots/tbrb-v024/ and docs/images/. Real
+cart/guitar/F18A/SGM: Craig's test.
+
 # YARG Rhythm v0.23.0
 Difficulty select (Craig: if games have different levels, give an
 option). Picking a song whose chart carries more than one guitar

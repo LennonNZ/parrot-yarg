@@ -5,10 +5,11 @@
 // the built-in original demo. Sound: the song's own audio
 // (.mogg in an RB3 package, song.mp3/song.ogg in a zip),
 // pre-converted in the plugin before play (stb_vorbis/minimp3
-// decode, mixdown, resample to the SDK DAC rate, int16 in PSRAM,
-// cached as <stem>.ypcm in /YARG for next time) and played through
-// the PSG as a DAC with back-to-back sample lists (the kit's
-// examples/samples method). Without a usable .mogg, a synthesised
+// decode, mixdown, resample to 10,749 Hz, one of 256 DAC levels a
+// byte in PSRAM, cached in /YARG for next time) and played through
+// the PSG as a DAC by the kernel's sample stream (333 T a sample,
+// no gaps between lists; v0.20.0 sound-A fix, ported in v0.24.0).
+// Without a usable .mogg, a synthesised
 // band plays instead: PSG always, AY-3-8910 via the custom
 // kernel's command 4 when an SGM is detected. See README.md.
 #include <stdio.h>
@@ -32,7 +33,7 @@
 #include "zip.h"
 #include "lzma2_dec.h"
 #include "minimp3.inc"
-#include "arcade/arcdac.h"  // SDK: int16 samples -> SN76489 DAC writes
+#include "pcm_table.h"          // made by tools/mkpcmtable.py
 
 static uint8_t list[FRAME_LIST_MAX];
 static cvin_t pad;
@@ -69,14 +70,26 @@ static int nentries, sel;
 // .ypcm audio caches the plugin made on an earlier play (not shown
 // in the chooser; matched to an RB3 file by stem)
 typedef struct { fs_file_t f; char stem[64]; char dir[96]; int part; } cache_t;
-static cache_t caches[64];
+static cache_t *caches;  // PSRAM (RAM is full; see main layout)
+#define MAX_CACHES 64
 static int ncaches;
 static uint8_t *psram_base;          // NULL: no PSRAM, no PCM audio
-#define PCM_SAMPLES ARC_PCM_N        // SDK arcdac: 100 samples a list
-#define PCM_RATE 5950                // ARC_PCM_N a list, lists back to back (SDK rate)
-#define PCM_MAX_SAMPLES (3u * 1024 * 1024)
-static int16_t *pcm_levels;          // PSRAM: int16 samples for SDK arcdac
-static arc_dac_t sdk_dac;            // SDK DAC converter (lib/arcade)
+// One sample slot of the kernel's stream (kernel.asm, a_pcm) is 333 T, and
+// a list is 176 of them with picture bytes and 4 with the frame's chores.
+#define PCM_SLOTS 176
+#ifndef YARG_VOICING
+#define YARG_VOICING 1             // voicings[]: 0 plain, 1 for a TV
+#endif
+#define CACHE_TAG (YARG_VOICING ? "YPCB" : "YPCA")  // the cache file's first bytes
+// (v0.21-v0.23 caches were also "YPCA" but int16 at 5,950 Hz: the rate
+// check in conv_try_cache rejects them, and voicing 1 writes "YPCB")
+#define PCM_SAMPLES (PCM_SLOTS + 4)  // DAC samples a list
+#define PCM_RATE 10749               // 3579545 / 333
+// PSRAM from PCM_OFF up. While a song is decoded its mix is kept there in 12
+// bits a sample (mix_get); finished, it is a pcm_table.h level a byte.
+#define PCM_OFF 0x160000u
+#define PCM_MAX_SAMPLES ((8u * 1024 * 1024 - PCM_OFF) / 3 * 2)
+static uint8_t *pcm_levels;
 static uint32_t pcm_samples;
 static bool pcm_ready;               // play pcm_levels, not the synth band
 static char cache_diag[24] = "";
@@ -266,7 +279,7 @@ static void add_stfs(const fs_file_t *f, const char *path, const char *label) {
 // decoder the same way during pre-conversion.
 static zip_t zip_state;
 static uint8_t *zip_window;  // PSRAM 32K inflate window
-#define ZIP_WINDOW_OFF 0x1E8000u
+#define ZIP_WINDOW_OFF 0x148000u
 static bool zip_file_read(void *ctx, uint32_t off, uint8_t *buf,
                           uint32_t len) {
   return read_at((fs_file_t *)ctx, off, buf, len);
@@ -425,7 +438,7 @@ static void scan_dir(const char *path, int depth) {
     static char full[96];
     snprintf(full, sizeof full, "%s/%s", path, e.name);
     if (e.is_dir) scan_dir(full, depth + 1);
-    else if (ncaches < 64 && strlen(e.name) > 5 &&
+    else if (caches && ncaches < MAX_CACHES && strlen(e.name) > 5 &&
              (has_ext(e.name, ".ypcm") ||
               (e.name[strlen(e.name) - 5] == '.' &&
                (e.name[strlen(e.name) - 4] == 'y' ||
@@ -586,6 +599,8 @@ static int hit_flash[5], miss_flash;
 typedef struct { int x, y, vx, vy, life; uint8_t col; } particle_t;
 static particle_t particles[64];
 static bool autoplay;
+static bool sgm;                 // kernel probe: a Super Game Module
+static bool sgm_band;            // keypad 9: its AY plays along with the recording
 static bool f18a; // kernel probe: fire-report bit 2 (F18A palette loaded)
 static int star_meter;          // 0..1000, activates at 500
 static bool star_active, paused;
@@ -683,10 +698,8 @@ static struct {
   uint32_t block, block_off;           // sequential .mogg reader
   uint32_t mogg_left, mogg_total;
   int channels, rate_in;
-  float acc; int acc_n, phase_acc;
-  float hp, shelf, bass;             // high-pass / presence / bass states
-  float bq[2][4];                    // 2 biquad low-pass states
-  float cf[2][5]; int cf_rate;       // their coefficients, per input rate
+  int fir_rate;                      // the input rate fir[] is made for
+  uint32_t in_n, out_i, out_f;       // resampler: samples in, the next one out
   uint32_t out_idx; int peak;        // peak raw sample, for normalising
   uint32_t io_off, io_total;           // cache read/write progress
   fs_file_t cache_f; char cache_dir[96]; char cache_name[80];
@@ -698,9 +711,11 @@ static struct {
   uint32_t mix_len;  // longest stem so far, in output samples
 } conv;
 #define CONV_IN_CAP (128u * 1024)
-#define CONV_ALLOC_OFF 0x130000u
-#define CONV_IN_OFF 0x1B0000u
-#define PCM_OFF (2u * 1024 * 1024)
+// (both inside file_buf, which nothing else uses while a song is decoded;
+// the 7z unpacker keeps its history pages in file_buf's first 512 KB and
+// its LZMA probs at PCM_OFF instead -- see unp_start_folder)
+#define CONV_ALLOC_OFF 0x30000u
+#define CONV_IN_OFF 0xB0000u
 
 static void stem_of(const char *path, char *out, size_t cap) {
   const char *base = strrchr(path, '/');
@@ -744,6 +759,7 @@ static int ensure_yarg_dir(void) {
 // entries for that folder. Called before every cache lookup, not just
 // at start-up, so a cache written earlier in the session is found.
 static void scan_caches(const char *path) {
+  if (!caches) return;
   for (int i = 0; i < ncaches;) {
     if (!strcasecmp(caches[i].dir, path)) caches[i] = caches[--ncaches];
     else i++;
@@ -753,7 +769,7 @@ static void scan_caches(const char *path) {
   fs_file_t e;
   while (fs_dir_next(&fs, &dir, &e) == 1) {
     size_t n = strlen(e.name);
-    if (e.is_dir || n <= 5 || ncaches >= 64) continue;
+    if (e.is_dir || n <= 5 || ncaches >= MAX_CACHES) continue;
     bool part = e.name[n-5]=='.' && (e.name[n-4]=='y'||e.name[n-4]=='Y') &&
       (e.name[n-3]=='p'||e.name[n-3]=='P') &&
       isdigit((unsigned char)e.name[n-2]) && isdigit((unsigned char)e.name[n-1]);
@@ -840,50 +856,231 @@ static void conv_fill(void) {
   conv.in_len += audio_read(conv.in + conv.in_len,
                             CONV_IN_CAP - conv.in_len);
 }
-// Resample only. The SDK has no file decoder or resampler, so
-// decode/mixdown/boxcar-decimate to the SDK DAC rate stays here;
-// everything after that -- level, knee, write order -- is the
-// SDK's lib/arcade arcdac, not custom code (Craig, v0.21.0:
-// "use the sdk to convert itself instead of you doing it").
-// No EQ, AGC, compressor, dither or custom DAC levels any more.
-static void conv_emit(float mono) {
-  conv.acc += mono; conv.acc_n++;
-  conv.phase_acc += PCM_RATE;
-  if (conv.phase_acc < conv.rate_in) return;
-  conv.phase_acc -= conv.rate_in;
-  float out = conv.acc_n ? conv.acc / conv.acc_n : 0;
-  conv.acc = 0; conv.acc_n = 0;
+// The mix while it's decoded, in PSRAM: 12 bits a sample, two samples in
+// three bytes. A sign, a 3-bit range and 8 bits in it (as G.711's A-law, with
+// four more bits), so quiet stems keep their detail: the error is 54 dB or
+// more under the sound at any level, below the DAC's own.
+static uint32_t mix_pack(int v) {
+  uint32_t neg = v < 0 ? 0x800u : 0, a = (uint32_t)(v < 0 ? -v : v);
+  if (a > 32767) a = 32767;
+  if (a < 256) return neg | a;
+  uint32_t seg = 1;
+  while (a >> (seg + 8)) seg++;
+  return neg | seg << 8 | (a >> (seg - 1) & 255);
+}
+static int mix_unpack(uint32_t c) {
+  uint32_t seg = c >> 8 & 7, m = c & 255;
+  int a = seg ? (int)((256 + m) << (seg - 1) | ((1u << (seg - 1)) >> 1))
+              : (int)m;
+  return c & 0x800 ? -a : a;
+}
+static int mix_get(uint32_t i) {
+  const uint8_t *p = pcm_levels + i / 2 * 3;
+  return mix_unpack(i & 1 ? (uint32_t)(p[1] >> 4 | p[2] << 4)
+                          : (uint32_t)(p[0] | (p[1] & 15) << 8));
+}
+static void mix_put(uint32_t i, int v) {
+  uint8_t *p = pcm_levels + i / 2 * 3;
+  uint32_t c = mix_pack(v);
+  if (i & 1) { p[1] = (uint8_t)((p[1] & 15) | c << 4); p[2] = (uint8_t)(c >> 4); }
+  else { p[0] = (uint8_t)c; p[1] = (uint8_t)((p[1] & 0xF0) | c >> 8); }
+}
+
+// Resampling to PCM_RATE: a Kaiser-windowed sinc, each output sample made at
+// its own time (the movie converter's way). Averaging the 4 or 5 input
+// samples nearest, as this did before, puts them up to 11 us off, which is
+// noise, and lets cymbals fold back as hiss. fir[] is half the (symmetric)
+// kernel, FIR_OS points an input sample, blended between points.
+#define FIR_TAPS 96
+#define FIR_OS 16
+static int16_t fir[FIR_TAPS / 2 * FIR_OS + 2];
+static float fir_in[2 * FIR_TAPS];       // the last FIR_TAPS samples, twice
+static float bessel_i0(float x) {
+  float sum = 1, term = 1;
+  for (int k = 1; k < 30; k++) { term *= x / (2 * k) * (x / (2 * k)); sum += term; }
+  return sum;
+}
+static void conv_resample_start(void) {
+  conv.fir_rate = 0; conv.in_n = conv.out_i = conv.out_f = 0;
+  memset(fir_in, 0, sizeof fir_in);
+}
+static void conv_fir_make(void) {
+  conv.fir_rate = conv.rate_in;
+  // the middle of the roll-off, in cycles an input sample
+  float low = conv.rate_in < PCM_RATE ? conv.rate_in : PCM_RATE;
+  float fc = 0.455f * low / conv.rate_in;
+  const float beta = 5.0f, i0b = bessel_i0(beta);
+  for (int k = 0; k <= FIR_TAPS / 2 * FIR_OS + 1; k++) {
+    float t = (float)k / FIR_OS, u = t / (FIR_TAPS / 2);
+    float w = 6.2831853f * fc * t, h = 0;
+    if (u < 1) h = (k ? sinf(w) / w : 1.0f) * bessel_i0(beta * sqrtf(1 - u * u)) / i0b;
+    fir[k] = (int16_t)lrintf(h * 32767);
+  }
+}
+static void conv_put(float out) {
+  // stems are decoded one after another and summed here; scaled
+  // down by sqrt(n) so the sum stays inside 16 bits
   float scale = conv.nstems > 1 ? 12000.0f / sqrtf((float)conv.nstems)
-                                : 12000.0f;
-  int raw = (int)(out * scale);
-  if (conv.out_idx < PCM_MAX_SAMPLES) {
-    if (conv.stem_idx > 0 && conv.out_idx < conv.mix_len)
-      raw += pcm_levels[conv.out_idx];
-    if (raw > 30000) raw = 30000;
-    if (raw < -30000) raw = -30000;
-    int dev = raw < 0 ? -raw : raw;
-    if (dev > conv.peak) conv.peak = dev;
-    pcm_levels[conv.out_idx++] = (int16_t)raw;
+                                : 30000.0f;
+  if (conv.out_idx >= PCM_MAX_SAMPLES) return;
+  int raw = (int)lrintf(out * scale);
+  if (conv.stem_idx > 0 && conv.out_idx < conv.mix_len)
+    raw += mix_get(conv.out_idx);
+  if (raw > 32000) raw = 32000;
+  if (raw < -32000) raw = -32000;
+  int dev = raw < 0 ? -raw : raw;
+  if (dev > conv.peak) conv.peak = dev;
+  mix_put(conv.out_idx++, raw);
+}
+static void conv_emit(float mono) {
+  if (conv.fir_rate != conv.rate_in) conv_fir_make();
+  uint32_t at = conv.in_n++ % FIR_TAPS;
+  fir_in[at] = fir_in[at + FIR_TAPS] = mono;
+  // an output sample at input time out_i + out_f / PCM_RATE, once the half
+  // of the kernel after it is in
+  while (conv.in_n >= conv.out_i + FIR_TAPS / 2 + 1) {
+    // x[0..TAPS-1]: input samples out_i - TAPS/2 + 1 .. out_i + TAPS/2
+    const float *x = fir_in + (conv.in_n % FIR_TAPS);
+    uint32_t extra = conv.in_n - (conv.out_i + FIR_TAPS / 2 + 1);
+    (void)extra;                         // (0: outputs keep up with inputs)
+    float pos = (float)conv.out_f * FIR_OS / PCM_RATE;
+    int i = (int)pos; float f = pos - i;
+    float a = 0, b = 0;
+    // before the output's time: distances frac, 1 + frac, ...
+    const float *q = x + FIR_TAPS / 2 - 1; const int16_t *h = fir + i;
+    for (int k = 0; k < FIR_TAPS / 2; k++, q--, h += FIR_OS) { a += *q * h[0]; b += *q * h[1]; }
+    float sum = a + (b - a) * f;
+    // after it: 1 - frac, 2 - frac, ...
+    a = b = 0; q = x + FIR_TAPS / 2; h = fir + FIR_OS - i - 1;
+    for (int k = 0; k < FIR_TAPS / 2; k++, q++, h += FIR_OS) { a += *q * h[1]; b += *q * h[0]; }
+    sum += a + (b - a) * f;
+    float low = conv.rate_in < PCM_RATE ? conv.rate_in : PCM_RATE;
+    conv_put(sum * (2 * 0.455f / 32767.0f) * low / conv.rate_in);
+    conv.out_f += conv.rate_in;
+    conv.out_i += conv.out_f / PCM_RATE; conv.out_f %= PCM_RATE;
   }
 }
 
+// ---- the sound of it ----
+// What the movie player found on a real console (A/B, 2026-11-10): even
+// levels on the measured ladder, plain rounding, the whole 0.15 to 2.40
+// swing and a limiter. Dither, error feedback, and picking levels by the
+// partial sums between a sample's three writes all sounded worse there.
+typedef struct {
+  float hp_hz;                       // 2-pole high-pass, 0: none
+  float shelf_db;                    // high shelf at 2.5 kHz
+  float agc_max;                     // most a quiet passage is lifted
+  float comp_at, comp_ratio, makeup; // compressor, on the RMS
+  float limit;                       // look-ahead limiter: peaks to here are full scale
+} voicing_t;
+static const voicing_t voicings[] = {
+    {0, 0, 1, 1, 1, 1, 0.70f},               // 0: the movie player's Music
+    {70, 4.0f, 4, 0.14f, 3.0f, 3.8f, 0.70f}, // 1: for a TV's speaker
+};
+typedef struct { float b0, b1, b2, a1, a2, x1, x2, y1, y2; } biquad_t;
+static float biquad(biquad_t *q, float x) {
+  float y = q->b0 * x + q->b1 * q->x1 + q->b2 * q->x2 - q->a1 * q->y1 - q->a2 * q->y2;
+  q->x2 = q->x1; q->x1 = x; q->y2 = q->y1; q->y1 = y;
+  return y;
+}
+static biquad_t biquad_highpass(float hz) {
+  float w = 6.2831853f * hz / PCM_RATE, c = cosf(w), al = sinf(w) / 1.4142f, a0 = 1 + al;
+  return (biquad_t){(1 + c) / 2 / a0, -(1 + c) / a0, (1 + c) / 2 / a0, -2 * c / a0, (1 - al) / a0, 0, 0, 0, 0};
+}
+static biquad_t biquad_highshelf(float hz, float db) {
+  float a = powf(10, db / 40), w = 6.2831853f * hz / PCM_RATE, c = cosf(w);
+  float k = 2 * sqrtf(a) * sinf(w) / 1.4f, a0 = (a + 1) - (a - 1) * c + k;
+  return (biquad_t){a * ((a + 1) + (a - 1) * c + k) / a0, -2 * a * ((a - 1) + (a + 1) * c) / a0,
+                    a * ((a + 1) + (a - 1) * c - k) / a0, 2 * ((a - 1) - (a + 1) * c) / a0,
+                    ((a + 1) - (a - 1) * c - k) / a0, 0, 0, 0, 0};
+}
 static void conv_finish_decode(void) {
   if (conv.v) { stb_vorbis_close(conv.v); conv.v = NULL; }
   pcm_samples = conv.out_idx > conv.mix_len ? conv.out_idx
                                             : conv.mix_len;
-  // SDK conversion: peak-normalise to full int16 and hand the
-  // samples to lib/arcade arcdac at playback. Its soft knee
-  // (straight to +-12,224, rounding to the DAC ends at +-32,767)
-  // is the SDK's loudness handling; no custom processing.
   if (conv.peak > 0) {
-    float g = 32767.0f / conv.peak;
-    for (uint32_t i = 0; i < pcm_samples; i++) {
-      if (!(i & 8191)) cvf_task(time_us_32());
-      int v = (int)(pcm_levels[i] * g);
-      pcm_levels[i] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+    const voicing_t *v = &voicings[YARG_VOICING];
+    // Some songs' intros sit 25-30 dB under the chorus: a slow gain, one a
+    // quarter second, lifts them part of the way, smoothed both ways so
+    // it's down again before a loud entry. gain * 16 in a byte.
+    static uint8_t agc[1765];
+    const uint32_t blk = PCM_RATE / 4;
+    uint32_t nblk = (pcm_samples + blk - 1) / blk;
+    if (nblk > sizeof agc) nblk = sizeof agc;
+    const float norm = 1.0f / conv.peak;
+    for (uint32_t b = 0; b < nblk; b++) {
+      if (!(b & 7)) cvf_task(time_us_32());
+      float ss = 0; uint32_t n = 0;
+      for (uint32_t i = b * blk; i < pcm_samples && i < (b + 1) * blk; i++, n++) {
+        float y = mix_get(i) * norm;
+        ss += y * y;
+      }
+      float rms = n ? sqrtf(ss / n) : 0, g = 1.0f;
+      if (rms > 0.0012f) {
+        g = powf(0.085f / rms, 0.7f);
+        if (g < 1.0f) g = 1.0f;
+        if (g > v->agc_max) g = v->agc_max;
+      }
+      agc[b] = (uint8_t)(g * 16.0f + 0.5f);
+    }
+    for (uint32_t b = 1; b < nblk; b++)
+      agc[b] = (uint8_t)((agc[b] * 5 + agc[b - 1]) / 6);
+    for (uint32_t b = nblk - 1; b-- > 0;)
+      agc[b] = (uint8_t)((agc[b] * 5 + agc[b + 1]) / 6);
+    biquad_t hp = biquad_highpass(v->hp_hz > 0 ? v->hp_hz : 1);
+    biquad_t hs = biquad_highshelf(2500, v->shelf_db);
+    const float atk = 1.0f - expf(-1.0f / (PCM_RATE * 0.005f));
+    const float rel = 1.0f - expf(-1.0f / (PCM_RATE * 0.150f));
+    const float lrel = 1.0f - expf(-1.0f / (PCM_RATE * 0.050f));
+    enum { LA = 21 };                    // the limiter looks 2 ms ahead
+    float ahead[LA + 1] = {0}, need[LA + 1];
+    for (int k = 0; k <= LA; k++) need[k] = 1;
+    float env = 0, cgain = 1, lg = 1;
+    int busy = 0;                        // samples until need[] is all 1 again
+    // the sound's sample i goes out LA later, so the bytes written stay
+    // behind the 12-bit ones still to be read
+    for (uint32_t i = 0; i < pcm_samples + LA; i++) {
+      if (!(i & 2047)) cvf_task(time_us_32());
+      float y = i < pcm_samples ? mix_get(i) * norm : 0;
+      if (v->hp_hz > 0) y = biquad(&hp, y);
+      if (v->shelf_db > 0) y = biquad(&hs, y);
+      if (v->agc_max > 1) {
+        uint32_t b = i / blk; if (b >= nblk) b = nblk - 1;
+        uint32_t b2 = b + 1 < nblk ? b + 1 : b;
+        float frac = (float)(i % blk) / blk;
+        y *= (agc[b] + (agc[b2] - agc[b]) * frac) / 16.0f;
+      }
+      if (v->comp_ratio > 1) {
+        float e = y * y;
+        env += (e > env ? atk : rel) * (e - env);
+        if (!(i & 7)) {                  // (the envelope is slow: 8 samples are nothing)
+          float over = sqrtf(env) / v->comp_at;
+          cgain = v->makeup * (over > 1 ? powf(over, 1 / v->comp_ratio - 1) : 1);
+        }
+        y *= cgain;
+      }
+      uint32_t at = i % (LA + 1);
+      float ay = y < 0 ? -y : y;
+      ahead[at] = y;
+      need[at] = ay > v->limit ? v->limit / ay : 1;
+      if (need[at] < 1) busy = LA + 1;
+      float target = 1;
+      if (busy) {
+        busy--;
+        for (int d = 0; d <= LA; d++) {  // d samples after the one going out
+          float n = need[(at + 1 + d) % (LA + 1)];
+          if (n < 1) { n += (1 - n) * d / LA; if (n < target) target = n; }
+        }
+      }
+      if (target < lg) lg = target;
+      else { lg += (1 - lg) * lrel; if (lg > target) lg = target; }
+      if (i < LA) continue;
+      y = ahead[(at + 1) % (LA + 1)] * lg / v->limit;
+      int lv = (int)lrintf(127.5f + 127.5f * y);
+      pcm_levels[i - LA] = (uint8_t)(lv < 0 ? 0 : lv > 255 ? 255 : lv);
     }
   }
-  pcm_ready = pcm_samples > PCM_RATE;
+  pcm_ready = pcm_samples > PCM_RATE;   // at least a second of audio
   if (!pcm_ready) { start_song(); return; }
   // cache it in /YARG for next time (best effort), in
   // parts of at most 200 clusters: <stem>.yp00, .yp01, ...
@@ -896,7 +1093,7 @@ static void conv_finish_decode(void) {
   }
   snprintf(conv.cache_dir, sizeof conv.cache_dir, "/YARG");
   snprintf(conv.cache_name, sizeof conv.cache_name, "%s", stem);
-  conv.io_total = 20 + 2 * pcm_samples;  // int16 a sample
+  conv.io_total = 20 + pcm_samples;  // one DAC index byte a sample
   conv.io_off = 0; conv.cache_open = false;
   conv.part = 0; conv.part_off = 0;
   conv.part_cap = 200u << fs.spc_shift << 9;
@@ -935,8 +1132,7 @@ static bool conv_open_decoder(void) {
       conv.audio_kind = 1;
       mp3dec_init(&conv.mp3);
       conv.channels = 0; conv.rate_in = 0;
-      conv.acc = 0; conv.hp = conv.shelf = conv.bass = 0; conv.cf_rate = 0;
-      memset(conv.bq, 0, sizeof conv.bq); conv.acc_n = conv.phase_acc = 0;
+      conv_resample_start();
       conv.out_idx = 0; if (!conv.stem_idx) conv.peak = 0;
       return true;
     }
@@ -955,8 +1151,7 @@ static bool conv_open_decoder(void) {
       stb_vorbis_close(conv.v); conv.v = NULL; return false;
     }
     conv.in_pos = used;
-    conv.acc = 0; conv.hp = conv.shelf = conv.bass = 0; conv.cf_rate = 0;
-    memset(conv.bq, 0, sizeof conv.bq); conv.acc_n = conv.phase_acc = 0;
+    conv_resample_start();
     conv.out_idx = 0; if (!conv.stem_idx) conv.peak = 0;
     return true;
   }
@@ -999,8 +1194,7 @@ static bool conv_open_decoder(void) {
     stb_vorbis_close(conv.v); conv.v = NULL; return false;
   }
   conv.in_pos = used;
-  conv.acc = 0; conv.hp = conv.shelf = conv.bass = 0; conv.cf_rate = 0;
-    memset(conv.bq, 0, sizeof conv.bq); conv.acc_n = conv.phase_acc = 0;
+  conv_resample_start();
   conv.out_idx = 0; if (!conv.stem_idx) conv.peak = 0;
   return true;
 }
@@ -1014,7 +1208,7 @@ static void conv_stem_done(void) {
     if (conv_open_decoder()) return;
   conv_finish_decode();
 }
-// cache header: "YPCM", rate, samples, source file size, .mogg size
+// cache header: CACHE_TAG, rate, samples, source file size, .mogg size
 static bool conv_try_cache(entry_t *e) {
   char stem[64], dir[96];
   stem_of(e->path, stem, sizeof stem);
@@ -1028,7 +1222,7 @@ static bool conv_try_cache(entry_t *e) {
         (strcasecmp(caches[i].dir, "/YARG") && strcasecmp(caches[i].dir, dir)) ||
         (caches[i].part != 0 && caches[i].part != -1)) continue;
     uint8_t hdr[20]; fs_file_t ff = caches[i].f;
-    if (!read_at(&ff, 0, hdr, sizeof hdr) || memcmp(hdr, "YPCA", 4))
+    if (!read_at(&ff, 0, hdr, sizeof hdr) || memcmp(hdr, CACHE_TAG, 4))
       continue;  // older cache format: reconvert below
     uint32_t rate, samples, src, mogg;
     memcpy(&rate, hdr + 4, 4); memcpy(&samples, hdr + 8, 4);
@@ -1036,7 +1230,7 @@ static bool conv_try_cache(entry_t *e) {
     if (rate != PCM_RATE || !samples || samples > PCM_MAX_SAMPLES ||
         src != (uint32_t)e->f.size || mogg != entry_audio_size(e))
       continue;
-    conv.io_total = 20 + 2 * samples; conv.io_off = 0;
+    conv.io_total = 20 + samples; conv.io_off = 0;
     conv.part = 0; conv.part_off = 0; conv.cache_open = false;
     snprintf(conv.cache_name, sizeof conv.cache_name, "%s", stem);
     snprintf(conv.cache_dir, sizeof conv.cache_dir, "%s", caches[i].dir);
@@ -1217,7 +1411,9 @@ static bool unp_start_folder(int folder) {
   unp.dec_init = false;
   for (int i = 0; i < UNP_PAGES; i++) unp.page_tag[i] = 0xFFFFFFFFu;
   if (fo->coder == ZIP_CODER_COPY) { unp.dec_init = true; return true; }
-  unp_probs = psram_base + CONV_ALLOC_OFF;
+  unp_probs = psram_base + PCM_OFF;  // not file_buf: its first 512 KB
+  // is the history page cache; PCM isn't made until after the unpack,
+  // and 512 KB of probs fits before the 6 MB dictionary at 2 MB
   unp_probs_used = 0;
   ISzAlloc alloc = {unp_alloc, unp_free};
   uint8_t *dic = psram_base + UNP_DIC_OFF;
@@ -1576,13 +1772,13 @@ static void conv_frame(void) {
         uint32_t at = conv.io_off + i;
         if (at < 20) {
           uint8_t hdr[20];
-          memcpy(hdr, "YPCA", 4);
+          memcpy(hdr, CACHE_TAG, 4);
           uint32_t rate = PCM_RATE, src = conv.e->f.size,
                    mogg = entry_audio_size(conv.e);
           memcpy(hdr + 4, &rate, 4); memcpy(hdr + 8, &pcm_samples, 4);
           memcpy(hdr + 12, &src, 4); memcpy(hdr + 16, &mogg, 4);
           sector[i] = hdr[at];
-        } else sector[i] = ((uint8_t *)pcm_levels)[at - 20];
+        } else sector[i] = pcm_levels[at - 20];
       }
       int wr = fs_write_sec(&fs, conv.part_off / 512, sector);
       if (wr != FS_OK) {
@@ -1609,7 +1805,7 @@ static void conv_frame(void) {
             (caches[i].part != 0 && caches[i].part != -1)) continue;
         uint8_t hdr[20]; fs_file_t ff = caches[i].f;
         uint32_t samples; 
-        ok = read_at(&ff, 0, hdr, sizeof hdr) && !memcmp(hdr, "YPCA", 4);
+        ok = read_at(&ff, 0, hdr, sizeof hdr) && !memcmp(hdr, CACHE_TAG, 4);
         if (ok) { memcpy(&samples, hdr + 8, 4); ok = samples == pcm_samples; }
       }
       if (ok) snprintf(cache_diag, sizeof cache_diag, "cached");
@@ -1651,7 +1847,7 @@ static void conv_frame(void) {
       if (!read_opened(conv.part_off, file_buf, n)) break;
       for (uint32_t i = 0; i < n; i++)
         if (conv.io_off + i >= 20)
-((uint8_t *)pcm_levels)[conv.io_off + i - 20] = file_buf[i];
+pcm_levels[conv.io_off + i - 20] = file_buf[i];
       conv.io_off += n; conv.part_off += n;
       if (conv.part_off >= conv.part_size) {
         conv.cache_open = false; conv.part++;
@@ -1676,7 +1872,7 @@ static void conv_frame(void) {
 // behind the highway in game. No art (or an unrecognised
 // variant) keeps the sunset backdrop. .milo_xbox in these
 // packages is lip-sync data, not a venue, so it is only noted.
-#define ART_OFF 0x1D0000u
+#define ART_OFF 0x130000u
 #define ART_W 192
 static uint8_t *art_fb;              // PSRAM 192x192 Coleco colours
 static bool art_ready;
@@ -1755,8 +1951,8 @@ static void art_decode_png(entry_t *e) {
   png_zip.entries[0].data_off = 2;
   png_zip.entries[0].comp_size = idat_len - 6;  // minus adler32
   png_zip.entries[0].uncomp_size = row_len * (uint32_t)h;
-  uint8_t *prev = psram_base + 0x1F0000u;  // row buffers (8K each)
-  uint8_t *cur = psram_base + 0x1F2000u;
+  uint8_t *prev = psram_base + 0x150000u;  // row buffers (8K each)
+  uint8_t *cur = psram_base + 0x152000u;
   memset(prev, 0, row_len);
   int out_y = 0;
   for (int y = 0; y < h; y++) {
@@ -2075,6 +2271,7 @@ static void draw_notes(void) {
     if (particles[i].life > 0)
       fb_rect(particles[i].x, particles[i].y, 2, 2, particles[i].col);
 }
+static void pcm_pump(void);          // the recording's lists (below)
 static void render(void) {
   char buf[64];
   // Play fast path: the backdrop (album art memcpy from PSRAM +
@@ -2139,6 +2336,8 @@ static void render(void) {
     snprintf(buf, sizeof buf, "# autoplay %s  %.24s",
              autoplay ? "ON" : "off", status);
     fb_text_shadow(8, 178, buf, autoplay ? FC_LGREEN : FC_GRAY);
+    if (sgm) fb_text_shadow(8, 46, sgm_band ? "9:SGM drums+bass ON" : "9:SGM drums+bass off",
+                            sgm_band ? FC_LGREEN : FC_WHITE);
   } else if (state == ST_DIFF) {
     draw_highway(frame_no * 16);
     fb_text_big(74, 2, "YARG", FC_LYELLOW, 3);
@@ -2217,8 +2416,11 @@ static void render(void) {
       fb_rect(0, 58, 56, 74, FC_BLACK);    // combo/multiplier/star
       fb_rect(84, 76, 88, 32, FC_BLACK);   // pause/countdown box
     }
+    pcm_pump();
     draw_highway(song_ms);
+    pcm_pump();
     draw_notes();
+    pcm_pump();
     play_bg_done = true;
     // HUD: title + score top, combo/multiplier left, progress right
     snprintf(buf, sizeof buf, "%.22s", chart.title);
@@ -2274,7 +2476,10 @@ static void render(void) {
         fb_rect(lane_x_p(l, 256) - 12, 178, 24, 4, lane_col[l]);
   }
   int y_end = state == ST_PLAY ? 185 : 192;
-  for (int y = 0; y < y_end; y++) frame_encode_row(y, fb + y * 256);
+  for (int y = 0; y < y_end; y++) {
+    if (!(y & 7)) pcm_pump();
+    frame_encode_row(y, fb + y * 256);
+  }
 }
 
 // ---- audio engine ----
@@ -2473,162 +2678,128 @@ static void ay_tone(uint8_t ay[14], int ch, int midi, int vol) {
   ay[8 + ch] = (uint8_t)vol;
 }
 
-// ---- PCM playback: back-to-back sample lists (examples/samples) --
-// 100 samples a list at the SDK rate through lib/arcade arcdac, evenly spaced,
-// with picture diff runs filling the time between samples. Each
-// list is a little longer than a TV frame, so the console runs
-// them back to back and the list length is the sample clock.
-// The blank part stays empty (a list no longer starts in blank).
+// ---- playing the recording ----
+// The kernel's sample stream (kernel.asm, a_pcm): a list is PCM_SAMPLES
+// samples, each a slot of 333 T with its three volume writes and four bytes
+// of picture, and the next list goes on in step. So the samples are evenly
+// spaced, 10,749 a second, with no gap between lists.
 //
-// v0.9.0 scroll fix: a sample slot leaves only ~266 T for picture
-// (step 497 - sample command 231). The old fill capped the diff
-// 150 T short of the slot, leaving 116 T -- less than a VRAM run's
-// 106 T header + 1 byte -- so the diff never ran at all, and the
-// exact-fit pad then chose 1 refresh byte + 1 PSG repeat (264 T)
-// over a 5-byte picture run (261 T). Measured in sim lists: ~110
-// refresh bytes a list, no diff, so the highway stopped scrolling
-// while audio played. Now the diff gets the whole slot (a ~5-byte
-// run a slot, ~620 picture bytes a list), bands are prioritised
-// (receptors/bottom first, rotating so no band starves), and only
-// the small remainder is padded. Sample starts can be up to ~25 T
-// early (7 us, 5% of a period) instead of exact -- inaudible next
-// to a frozen picture.
-#define PCM_LIST_T ARC_PCM_LIST_T  // SDK list length, back to back
-#define PCM_AY_T (90 + 45 * 7)  // AY bass/drums command, once a list
-#define PCM_FIRST_T (54 + PCM_AY_T)
-#define PCM_STEP_T ((PCM_LIST_T - PCM_FIRST_T - (75 + 52 * 11) - 52) / (PCM_SAMPLES - 1))
-// picture bands: pattern/colour x bottom/middle/top thirds
-static const uint32_t pcm_band_lo[6] = {4096, 10240, 2048, 8192, 0, 6144};
-static uint32_t pcm_band_cursor[6] = {4096, 10240, 2048, 8192, 0, 6144};
-static bool pcm_band_done[6];
-static uint32_t pcm_refresh;
-static uint8_t pcm_last_b[3] = {0x9F, 0xBF, 0xDF};  // last SDK DAC writes (pad repeat)
-static void pcm_refresh_run(frame_out_t *o, uint32_t until) {
-  while (o->cost + 106 + 31 <= until && o->len + 6 < FRAME_LIST_MAX) {
-    uint32_t n = (until - o->cost - 106) / 31;
-    if (n > 255) n = 255;
-    // never write past the list buffer, whatever the cost says
-    if (o->len + 4 + n >= FRAME_LIST_MAX)
-      n = FRAME_LIST_MAX > o->len + 4 ? FRAME_LIST_MAX - o->len - 5 : 0;
-    uint32_t i = pcm_refresh;
-    uint32_t end = i < FRAME_TABLE ? FRAME_TABLE : 2 * FRAME_TABLE;
-    if (i + n > end) n = end - i;
-    if (!n) break;  // buffer full: never spin (v0.17 bound could loop)
-    uint16_t address = (uint16_t)(i < FRAME_TABLE ? FRAME_PATTERN + i
-                                                  : FRAME_COLOUR + i - FRAME_TABLE);
-    o->list[o->len++] = 1;
-    o->list[o->len++] = (uint8_t)address;
-    o->list[o->len++] = (uint8_t)(address >> 8 | 0x40);
-    o->list[o->len++] = (uint8_t)n;
-    memcpy(o->list + o->len, frame_shown + i, n);
-    o->len += n;
-    o->cost += 106 + 31 * n;
-    pcm_refresh = (i + n) % (2 * FRAME_TABLE);
+// The lists come from pcm_pump(), which render() calls as it goes: the
+// console plays a list again when the next isn't ready, and that's heard, so
+// the sound can't wait for a slow picture. stream_pos counts the samples
+// handed over. It is the song's clock (song_ms) while the stream plays, and
+// the next list starts at exactly the sample after the last one's.
+static bool stream_on;
+static uint32_t stream_pos;          // the next list's first sample
+static uint32_t stream_ramp;         // 0..512: fades the resting level in
+static int stream_duck;              // 256 full, 128 after a miss
+static uint8_t ay_sent[14]; static bool ay_known;
+static void drums_bass_ay(uint8_t ay[14]) {
+  memset(ay, 0, 14); ay[7] = 0x3F;
+  if (!sgm_band) return;
+  if (v_bass.vol > 0) {
+    ay_tone(ay, 2, v_bass.midi, v_bass.vol > 7 ? 7 : v_bass.vol);
+    ay[7] &= (uint8_t)~4;
+  }
+  if (noise_vol > 0) {
+    ay[6] = (uint8_t)noise_ay_period;
+    ay[8] = (uint8_t)(noise_vol / 2);
+    ay[7] &= (uint8_t)~8;
   }
 }
-static void pcm_fill(frame_out_t *o, uint32_t until) {
-  // diff first, in band-priority order (rotated a band a list so
-  // the top/middle still get first crack regularly)
+// picture bands: pattern/colour x bottom/middle/top thirds, in an order that
+// goes round, so the highway comes first and nothing starves
+static const uint16_t pcm_band_lo[6] = {4096, 10240, 2048, 8192, 0, 6144};
+static uint16_t pcm_band_at[6];      // where the search in each got to
+static uint8_t pcm_band_done;        // bits: no differences left, this list
+static uint32_t pcm_refresh;
+static uint32_t pcm_picture(void) {  // where the next four bytes go
   static const uint8_t order[4][6] = {
       {0, 1, 2, 3, 4, 5}, {2, 3, 0, 1, 4, 5},
       {1, 0, 3, 2, 5, 4}, {4, 5, 2, 3, 0, 1}};
-  const uint8_t *ord = order[frame_no & 3];
-  for (int b = 0; b < 6 && o->cost + 106 + 31 <= until; b++) {
+  const uint8_t *ord = order[(stream_pos / PCM_SAMPLES) & 3];
+  for (int b = 0; b < 6; b++) {
     int band = ord[b];
-    if (pcm_band_done[band]) continue;
-    uint32_t lo = pcm_band_lo[band];
-    if (frame_diff_range(o, until, 31, lo, lo + 2048,
-                         &pcm_band_cursor[band]))
-      pcm_band_done[band] = true;  // no rescan this list
+    if (pcm_band_done >> band & 1) continue;
+    const uint32_t lo = pcm_band_lo[band];
+    uint32_t at = pcm_band_at[band];
+    for (uint32_t n = 0; n < 2048; n++, at = (at + 1) & 2047)
+      if (frame_want[lo + at] != frame_shown[lo + at]) {
+        if (at > 2044) at = 2044;
+        pcm_band_at[band] = (uint16_t)((at + 4) & 2047);
+        return lo + at;
+      }
+    pcm_band_done |= (uint8_t)(1 << band);
   }
-  // pad the remainder: refresh bytes first (harmless re-sends),
-  // then a DAC-level repeat if that fills it better
-  pcm_refresh_run(o, until);
-  uint32_t r = until > o->cost ? until - o->cost : 0;
-  int best_nb = 0; uint32_t best = 0;
-  for (int nb = 1; nb <= 6; nb++) {
-    uint32_t c = 75 + 52 * (uint32_t)nb;
-    if (c <= r && c > best && o->len + 2 + nb < FRAME_LIST_MAX) {
-      best = c; best_nb = nb;
-    }
-  }
-  if (best_nb) {
-    uint8_t *b = pcm_last_b;
-    o->list[o->len++] = 2; o->list[o->len++] = (uint8_t)best_nb;
-    for (int i = 0; i < best_nb; i++) o->list[o->len++] = b[i % 3];
-    o->cost += best;
-  }
+  uint32_t i = pcm_refresh;          // nothing new: the same bytes again
+  pcm_refresh = (i + 4) % (2 * FRAME_TABLE);
+  return i;
+}
+static uint8_t *pcm_sample(uint8_t *p, uint32_t at) {
+  int lv = at < pcm_samples ? pcm_levels[at] : PCM_REST;
+  int duck = miss_flash > 0 ? 128 : 256;   // eased, so it doesn't click
+  if (stream_duck != duck) stream_duck += stream_duck < duck ? 1 : -1;
+  if (stream_duck != 256) lv = PCM_REST + (lv - PCM_REST) * stream_duck / 256;
+  if (stream_ramp < 512) lv = lv * (int)stream_ramp++ / 512;
+  const uint16_t a = pcm_table[lv];
+  *p++ = (uint8_t)(0xD0 | (a & 15));
+  *p++ = (uint8_t)(0xB0 | (a >> 4 & 15));
+  *p++ = (uint8_t)(0x90 | a >> 8);
+  return p;
 }
 static size_t build_pcm_list(uint8_t *out) {
-  frame_out_t o = {out, 0, 0};
-  out[o.len++] = 0; o.cost += 54;              // empty blank part
-  // SGM AY accompaniment (bass + drums from the chart), once a
-  // list: the kernel probed for a real AY at start-up and skips
-  // these writes on a stock console, where the recording on the
-  // PSG DAC is the fallback. Cost is accounted either way, so the
-  // list stays back-to-back on both.
-  {
-    uint8_t ay[14]; memset(ay, 0, sizeof ay); ay[7] = 0x3F;
-    // Kept quiet and at pitch (v0.10.0): the chart bass is lanes,
-    // so the note is a root/fifth/octave guess that often clashes
-    // with the recording's real bass line, and a sub-octave square
-    // at volume 9 droned under it. The recording carries the song;
-    // the AY just adds a little weight when an SGM is fitted.
-    if (v_bass.vol > 0) {
-      ay_tone(ay, 2, v_bass.midi, v_bass.vol > 5 ? 5 : v_bass.vol);
-      ay[7] &= ~4;
-    }
-    if (noise_vol > 0) {
-      ay[6] = (uint8_t)noise_ay_period;
-      ay[8] = (uint8_t)(noise_vol / 3);
-      ay[7] &= ~8;
-    }
-    static const uint8_t regs[7] = {2, 3, 6, 7, 8, 9, 10};
-    // AY is command 4 in the blank part but command 3 in the
-    // active part (kernel.asm vop/aop: active 3 is AY, since
-    // active has no VDP-register command). This list's blank part
-    // is already ended above, so it must be 3 here: emitting 4
-    // fell through to `jp frame` on the real kernel and truncated
-    // every PCM list at its second byte -- no samples, no picture
-    // diff, screen frozen on countdown "1" (Craig, v0.9-v0.18;
-    // the simulator's list model accepts 4 in either part, which
-    // is why sim tests passed). test/kernel_list_check.py walks
-    // lists.bin the way the kernel does.
-    out[o.len++] = 3; out[o.len++] = 7;
-    for (int i = 0; i < 7; i++) {
-      out[o.len++] = regs[i]; out[o.len++] = ay[regs[i]];
-    }
-    o.cost += PCM_AY_T;
+  uint8_t *p = out;
+  uint32_t at = stream_pos;
+  *p++ = 0;                                    // the blank part: empty
+  *p++ = 4; *p++ = PCM_SLOTS;
+  pcm_band_done = 0;
+  for (int k = 0; k < PCM_SLOTS; k++) {
+    p = pcm_sample(p, at++);
+    const uint32_t i = pcm_picture();
+    const uint16_t address = (uint16_t)(i < FRAME_TABLE ? FRAME_PATTERN + i
+                                                        : FRAME_COLOUR + i - FRAME_TABLE);
+    *p++ = (uint8_t)address;
+    *p++ = (uint8_t)(address >> 8 | 0x40);
+    memcpy(p, frame_want + i, 4);
+    memcpy(frame_shown + i, frame_want + i, 4);
+    p += 4;
   }
-  memset(pcm_band_done, 0, sizeof pcm_band_done);
-  // SDK conversion: this list's int16 samples through lib/arcade
-  // arcdac (soft knee, fade-in, write order, parked tones).
-  static int16_t smp[ARC_PCM_N];
-  int32_t idx = (int32_t)((int64_t)(song_ms + 17) * PCM_RATE / 1000);
-  for (int k = 0; k < PCM_SAMPLES; k++) {
-    int32_t at = idx + k;
-    int v = (at >= 0 && at < (int32_t)pcm_samples) ? pcm_levels[at] : 0;
-    if (miss_flash > 0) v /= 2;  // duck
-    smp[k] = (int16_t)v;
-  }
-  const arc_pcm_t *pcm = arc_dac_samples(&sdk_dac, smp, PCM_SAMPLES);
-  for (int k = 0; k < PCM_SAMPLES; k++) {
-    pcm_fill(&o, PCM_FIRST_T + (uint32_t)k * PCM_STEP_T);
-    uint8_t b[11];
-    memcpy(b, pcm->s[k], 3);
-    memcpy(pcm_last_b, pcm->s[k], 3);
-    int nb = 3;
-    if (k == 0) {  // SDK park bytes: tones at period 1, noise off
-      memcpy(b + 3, pcm->more, pcm->nmore);
-      nb = 3 + pcm->nmore;
+  p = pcm_sample(p, at++);
+  p = pcm_sample(p, at++);
+  // a tone parked at a period of 1 again, or the noise off, in turn: a byte
+  // the console misreads then doesn't last
+  static const uint8_t park[4][2] = {{0x81, 0x00}, {0xA1, 0x00}, {0xC1, 0x00}, {0xFF, 0xFF}};
+  memcpy(p, park[(stream_pos / PCM_SAMPLES) & 3], 2); p += 2;
+  p = pcm_sample(p, at++);
+  {  // three AY registers: those that changed, then the rest in turn
+    static const uint8_t regs[7] = {7, 8, 10, 4, 5, 6, 9};
+    static uint8_t turn;
+    uint8_t ay[14]; int n = 0;
+    drums_bass_ay(ay);
+    for (int k = 0; k < 7 && n < 3; k++)
+      if (!ay_known || ay[regs[k]] != ay_sent[regs[k]]) {
+        ay_sent[regs[k]] = ay[regs[k]];
+        *p++ = regs[k]; *p++ = ay[regs[k]]; n++;
+      }
+    ay_known = true;
+    for (; n < 3; n++) {
+      const uint8_t reg = regs[turn++ % 7];
+      ay_sent[reg] = ay[reg];
+      *p++ = reg; *p++ = ay[reg];
     }
-    out[o.len++] = 2; out[o.len++] = (uint8_t)nb;
-    memcpy(out + o.len, b, nb); o.len += nb;
-    o.cost += 75 + 52 * nb;
   }
-  pcm_fill(&o, PCM_LIST_T - 52);
-  out[o.len++] = 0; o.cost += 52;
-  return o.len;
+  p = pcm_sample(p, at++);
+  return (size_t)(p - out);
+}
+static void pcm_pump(void) {
+  if (!stream_on || cvf_waiting()) return;
+  const size_t n = build_pcm_list(list);
+  if (cvf_publish(list, n)) stream_pos += PCM_SAMPLES;
+}
+// the song's time at the start of the list the console is playing
+static int32_t stream_ms(void) {
+  const int64_t at = (int64_t)stream_pos - PCM_SAMPLES * (cvf_waiting() ? 2 : 1);
+  return (int32_t)(at * 1000 / PCM_RATE);
 }
 static bool pcm_playing(void) {
   return state == ST_PLAY && !paused && pcm_ready && song_ms >= 0 &&
@@ -2640,7 +2811,6 @@ static bool pcm_playing(void) {
 // Channels: 0 vocal (or guitar/pad), 1 guitar (or pad), 2 bass.
 static int blank_guard;
 static size_t build_list(uint8_t *out) {
-  if (pcm_playing()) { blank_guard = 4; return build_pcm_list(out); }
   // Lists after back-to-back PCM lists do not start in the
   // vertical blank (the PCM list overruns the frame, and the
   // first normal list's blank wait pushes its end into the next
@@ -2650,11 +2820,14 @@ static size_t build_list(uint8_t *out) {
   // normal list.
   bool after_pcm = blank_guard > 0;
   if (blank_guard > 0) blank_guard--;
-  uint8_t snd[10]; memcpy(snd, frame_psg_silence, 10);
+  // (with a recording to come, the silent tones wait parked for it)
+  static const uint8_t parked[10] = {0x81, 0x00, 0x9F, 0xA1, 0x00, 0xBF,
+                                     0xC1, 0x00, 0xDF, 0xFF};
+  uint8_t snd[10]; memcpy(snd, pcm_ready ? parked : frame_psg_silence, 10);
   static uint8_t ay[14];
   for (int i = 0; i < 14; i++) ay[i] = 0;
   ay[7] = 0x3F; // all off; enabled per voice below
-  if (state == ST_PLAY && !paused) {
+  if (state == ST_PLAY && !paused && !(pcm_ready && song_ms > -60)) {
     voice_t *ch0 = v_vox.vol > 0 ? &v_vox :
                    v_gtr.vol > 0 ? &v_gtr : &v_pad;
     voice_t *ch1 = ch0 == &v_vox && v_gtr.vol > 0 ? &v_gtr :
@@ -2928,13 +3101,14 @@ static void game_frame(void) {
       }
     }
   }
-  // a PCM list is 120 samples at 7,120/s = 16.85 ms, back to back;
-  // other lists run at the TV frame, 16.683 ms
-  bool pcm_tick = pcm_ready && song_ms >= 0;
-  song_ms_acc += pcm_tick ? PCM_SAMPLES * 1000 : 100000;
-  int tick_div = pcm_tick ? PCM_RATE : 6000;
-  song_ms += song_ms_acc / tick_div;
-  song_ms_acc %= tick_div;
+  if (stream_on) {
+    const int32_t t = stream_ms();     // the recording is the clock
+    if (t > song_ms) song_ms = t;
+  } else {                             // a TV frame, 16.683 ms
+    song_ms_acc += 100000;
+    song_ms += song_ms_acc / 6000;
+    song_ms_acc %= 6000;
+  }
   // misses
   while (next_note < chart.nnotes &&
          chart.notes[next_note].ms < song_ms - 140) {
@@ -2973,9 +3147,9 @@ int main(void) {
     chart_p = (chart_t *)(psram_base + 0x10000);
     entries = (entry_t *)(psram_base + 0x29000); // 26K, before file_buf
     file_buf = psram_base + 0x30000; file_cap = 1024 * 1024;
-    pcm_levels = (int16_t *)(psram_base + PCM_OFF);
-    arc_dac_init(&sdk_dac);
+    pcm_levels = psram_base + PCM_OFF;
     art_fb = psram_base + ART_OFF;
+    caches = (cache_t *)(psram_base + 0x142000);  // 16K, art..zip window
     zip_window = psram_base + ZIP_WINDOW_OFF;
   }
   chart_demo(&chart);
@@ -2985,17 +3159,19 @@ int main(void) {
     cvf_task(time_us_32());
     if (tried) cvusb_task();
     if (pending && cvf_publish(list, len)) pending = false;
+    pcm_pump();
     if (pending || cvf_frames() == seen) continue;
     uint32_t frames_now = cvf_frames();
     uint32_t frames_delta = frames_now - seen;
     seen = frames_now;
     // If render missed TV frames, the song clock must still advance
     // by real elapsed time, else the song plays in slow motion.
-    if (frames_delta > 1 && state == ST_PLAY && !paused)
+    if (frames_delta > 1 && state == ST_PLAY && !paused && !stream_on)
       song_ms += (int32_t)((frames_delta - 1) * 16683 / 1000);
     uint8_t joy, fire, key;
     cvf_input(&joy, &fire, &key);
-    if (fire & 4) f18a = true; // spare bit: kernel found an F18A
+    if (fire & 4) f18a = true; // spare bits: kernel found an F18A,
+    if (fire & 8) sgm = true;  // a Super Game Module
     cvin_frame(&pad, joy, fire, key);
     // cvin_update() after poll_guitar() below: it reads pad 0 and
     // would consume the latched tap a quick strum relies on
@@ -3053,6 +3229,7 @@ int main(void) {
         snprintf(status, sizeof status, "GUITAR FRETS %s",
                  gtr_flip ? "ABYXL" : "BAXYL");
       }
+      if (frame_console_key == 9 && sgm) sgm_band = !sgm_band;
       if (idle_frames > 600 && !autoplay) { // attract mode
         autoplay = true; idle_frames = 0;
         if (!demo_loaded) { chart_demo(&chart); demo_loaded = true; }
@@ -3132,6 +3309,16 @@ int main(void) {
     }
     (void)mounted; (void)prev_fret_mask;
     render();
+    if (pcm_playing()) {
+      if (!stream_on) {
+        stream_on = true;
+        stream_pos = (uint32_t)((int64_t)(song_ms + 17) * PCM_RATE / 1000);
+        stream_ramp = 0; stream_duck = 256; ay_known = false;
+      }
+      pcm_pump();
+      continue;
+    }
+    if (stream_on) { stream_on = false; blank_guard = 4; }
     len = build_list(list);
     pending = true;
   }

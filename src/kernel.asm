@@ -47,6 +47,8 @@
 ;   active display part, VRAM writes 31 T apart (the console's floor is 28)
 ;     1 lo hi n d*n     VRAM run
 ;     2 n d*n           PSG bytes
+;     3 n (r v)*n       AY register writes (SGM)
+;     4 n slots...      the sample stream (a_pcm): it ends the list
 ;     0                 end of the list: wait for the next frame
 ;
 ; Costs in T, counting the ColecoVision's wait state on every M1 fetch, and
@@ -222,6 +224,8 @@ aop:            ld      a,(hl)
                 jr      z,a_psg
                 dec     a
                 jr      z,a_ay
+                dec     a
+                jp      z,a_pcm
                 jp      frame                   ; 0: the list is done
 
 v_run:          ld      c,VDP_CTRL
@@ -297,6 +301,172 @@ a_ay:           ld      b,(hl)
                 inc     hl
                 djnz    .skip
                 jp      aop
+
+; ---- the sample stream ----------------------------------------------------
+; 4 n, then n slots of 9 bytes:
+;     v2 v1 v0          the three volume writes, tone 2 first: one sample
+;     lo hi d d d d     four bytes of VRAM at lo, hi|$40
+; and four tail slots with a frame start's chores in place of the VRAM:
+;     v2 v1 v0          the joystick and the keypad reported
+;     v2 v1 v0 p p      the fire buttons reported; two PSG bytes that park
+;                       a tone again (a byte misread then doesn't last)
+;     v2 v1 v0 (r v)*3  three AY writes, skipped without an SGM
+;     v2 v1 v0          $FFF0+seq: the next list
+; Every slot is 333 T, the tail's too (a PSG write counted as 47: 18 and
+; the chip's 29 T of READY), and a list that starts with 0 4 goes straight
+; on in the same time. So the samples come at 3579545 / 333 = 10,749 a
+; second with no gap or jitter, between lists or in them.
+;
+; The first list in may see one NMI. The VDP's status isn't read here, so
+; its interrupt line stays low after that and no more NMIs come (they are
+; edges) until pcm_out reads the status. FRAMES stands still meanwhile.
+; The VDP's writes are 31 T apart or more, as in a_run.
+SLOT_T          EQU     333
+
+a_pcm:          ld      d,(hl)
+                inc     hl
+.slot:          ld      c,PSG                   ; 8
+                outi                            ; 47 x 3
+                outi
+                outi
+                ld      c,VDP_CTRL              ; 8
+                outi                            ; 18
+                outi                            ; 18
+                ld      c,VDP_DATA              ; 8
+                nop                             ; 5
+                outi                            ; 18
+                jr      $+2                     ; 13
+                outi
+                jr      $+2
+                outi
+                jr      $+2
+                outi
+                dec     d                       ; 5
+                jp      nz,.slot                ; 11: 333
+
+; tail 1: the joystick, then the keypad
+                ld      c,PSG
+                outi
+                outi
+                outi                            ; 149
+                out     (JOY_MODE),a            ; 12
+                ld      b,0xFF                  ; 8
+                in      a,(CTRL1)               ; 12
+                ld      e,a                     ; 5
+                out     (KEY_MODE),a            ; 12
+                and     0x0F                    ; 8
+                or      0xC0                    ; 8
+                ld      c,a                     ; 5
+                ld      a,(bc)                  ; 8     report the joystick
+                in      a,(CTRL1)               ; 12
+                ld      d,a                     ; 5
+                and     0x0F                    ; 8
+                or      0xE0                    ; 8
+                ld      c,a                     ; 5
+                ld      a,(bc)                  ; 8     report the keypad
+                ld      a,e                     ; 5
+                rlca                            ; 5
+                rlca                            ; 5
+                and     1                       ; 8     left fire to bit 0
+                ld      e,a                     ; 5
+                ld      a,d                     ; 5
+                rlca                            ; 5
+                rlca                            ; 5
+                rlca                            ; 5     right fire to bit 1 (tail 2 goes on with A)
+                ld      c,0                     ; 8     (filler)
+                nop                             ; 5: 334
+
+; tail 2: the fire buttons, a tone parked again
+                ld      c,PSG
+                outi
+                outi
+                outi                            ; 149
+                and     2                       ; 8
+                or      e                       ; 5
+                ld      e,a                     ; 5
+                ld      a,(F18A_FLAG)           ; 14
+                or      e                       ; 5
+                or      0xD0                    ; 8
+                ld      c,a                     ; 5
+                ld      b,0xFF                  ; 8
+                ld      a,(bc)                  ; 8     report the fire buttons
+                ld      c,PSG                   ; 8
+                outi                            ; 47
+                outi                            ; 47
+                nop                             ; 5
+                nop                             ; 5
+                nop                             ; 5: 332
+
+; tail 3: three AY writes
+                ld      c,PSG
+                outi
+                outi
+                outi                            ; 149
+                ld      a,(SGM_FLAG)            ; 14
+                or      a                       ; 5
+                jr      z,.noay                 ; 8 / 13
+                ld      c,AY_SEL                ; 8
+                outi                            ; 18
+                inc     c                       ; 5
+                outi                            ; 18
+                dec     c                       ; 5
+                outi
+                inc     c
+                outi
+                dec     c
+                outi
+                inc     c
+                outi                            ; 141 with the ld c
+                nop                             ; 5
+                jr      .aydone                 ; 13: 335
+.noay:          ld      a,l                     ; 5     (a list is 4K at $9000: its low byte may carry)
+                add     a,6                     ; 8
+                ld      l,a                     ; 5
+                ld      a,h                     ; 5
+                adc     a,0                     ; 8
+                ld      h,a                     ; 5: 36
+                ld      b,7                     ; 8
+.pad:           djnz    .pad                    ; 14 x 6 + 9
+                nop
+                nop
+                nop                             ; 15: 333
+.aydone:
+
+; tail 4: the next list
+                ld      c,PSG
+                outi
+                outi
+                outi                            ; 149
+                ld      a,(SEQ)                 ; 14
+                inc     a                       ; 5
+                ld      (SEQ),a                 ; 14
+                and     0x0F                    ; 8
+                or      0xF0                    ; 8
+                ld      c,a                     ; 5
+                ld      b,0xFF                  ; 8
+                ld      a,(bc)                  ; 8     the cart puts the next list at $9000
+                ld      hl,LIST                 ; 11
+                ld      a,(hl)                  ; 8
+                or      a                       ; 5
+                jp      nz,pcm_out              ; 11
+                inc     hl                      ; 7
+                ld      a,(hl)                  ; 8
+                cp      4                       ; 8
+                jp      nz,pcm_out              ; 11
+                inc     hl                      ; 7
+                nop                             ; 5
+                nop                             ; 5
+                ld      d,(hl)                  ; 8
+                inc     hl                      ; 7
+                jp      a_pcm.slot              ; 11: 331
+
+; an ordinary list after the stream: the status read lets NMIs come again,
+; so the wait for the frame after this list ends at the next vertical blank
+pcm_out:        ld      a,(FRAMES)
+                ld      (SEEN),a
+                in      a,(VDP_CTRL)
+                ld      hl,LIST
+                jp      vop
 
 ; ---- setup ----------------------------------------------------------------
 psg_init:       ld      a,0x9F
@@ -384,7 +554,10 @@ sgm_probe:      xor     a
 ; and next plugin inherit a stock-looking VDP (palette itself stays,
 ; it is in effect locked too). Flag reported to the cart in the spare
 ; bit 2 of the fire-buttons report ($FFD0+4), which cvin ignores.
-f18a_probe:     xor     a
+f18a_probe:     ld      a,(SGM_FLAG)            ; bit 3 of the same report: an SGM
+                rlca
+                rlca
+                rlca
                 ld      (F18A_FLAG),a
                 ld      hl,f18a_unlock
                 ld      b,8
@@ -430,7 +603,8 @@ f18a_probe:     xor     a
                 in      a,(VDP_DATA)
                 cp      0x12            ; GPU overwrote its first word
                 ret     nz              ; stock: vdp_init repairs regs
-.found:         ld      a,4             ; fire-report bit 2
+.found:         ld      a,(F18A_FLAG)
+                or      4               ; fire-report bit 2
                 ld      (F18A_FLAG),a
                 ld      a,0xC0          ; VR47: palette mode, auto, idx 0
                 out     (VDP_CTRL),a

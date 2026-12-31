@@ -1,8 +1,13 @@
 # YARG Rhythm for Parrot Cart
 
 A five-lane rhythm game for the ColecoVision Parrot Cart, playing
-Rock Band RB3 and Clone Hero/YARG song charts. Not affiliated with YARC or YARG; chart
+Rock Band RB3 and Clone Hero/YARG song charts with in-plugin audio
+conversion, USB guitar, SGM and F18A support. Not affiliated with YARC or YARG; chart
 formats are read as documented by the community.
+
+![Menu](docs/images/menu.png)
+![Difficulty select](docs/images/difficulty.png)
+![Gameplay](docs/images/gameplay.png)
 
 ## How to use it
 
@@ -84,21 +89,23 @@ Sustains score while the fret stays held.
 ## Sound, and the SGM
 
 The song's own audio plays. When you pick a song, the plugin
-itself pre-converts its audio before play: the `.mogg` inside an
-RB3 package, or `song.mp3`/`song.ogg` inside a song zip. It
-decodes the Ogg Vorbis stems (stb_vorbis) or the MP3 (minimp3),
-mixes them to mono and resamples to the SDK DAC rate
-(100 samples a list, about 5,950 a second). Conversion to the
-console is the SDK's own: lib/arcade's arcdac takes int16
-samples and does the level, soft knee, fade-in and volume-write
-order (the samples example / mkdac3.py table). No custom EQ,
-AGC, compressor, dither or DAC levels (v0.21.0, Craig's call:
-"use the sdk to convert itself"). The SDK has no file decoder
-or resampler, so decode/mix/resample in-plugin is all that
-remains custom. Sample lists run back to back, picture diff
-filling between samples. Telephone-ish quality: mono, nothing
-above about 3 kHz. No computer-side conversion; caches from
-before v0.21.0 are ignored and reconverted once.
+converts its audio first: the `.mogg` inside an RB3 package, or
+the `song.mp3`/`song.ogg` and stems inside a song zip or `.7z`.
+It decodes them, mixes them to mono, resamples to 10,749 samples
+a second (sound up to about 4.8 kHz), lifts the treble a little
+for a TV speaker, evens out the loudness, and stores each sample
+as one of 256 levels. Playback uses the Coleco sound chip as a
+DAC: three tones held still, their volumes summed. The levels
+are the movie player's, measured on a real console.
+
+The console plays the samples through a stream in the plugin's
+own kernel. Every sample takes exactly 333 Z80 cycles, and one
+list of samples runs into the next in step, so there are no
+gaps. The song's clock is the count of samples played, so the
+notes stay with the music, and a slow picture can no longer
+hold up the sound. Caches from before v0.24.0 (including the
+v0.21-v0.23 SDK-rate caches) are ignored and converted again
+once. Songs play up to about 7:10.
 
 Conversion takes a while the first time (a progress bar shows;
 `*` cancels), so the result is cached in
@@ -111,13 +118,13 @@ An encrypted `.mogg` (no Ogg stream after its header) cannot be
 decoded; those songs, and the demo, play a synthesised band
 instead: the chart's vocal pitches, drum pattern and bass
 rhythm on PSG, with the guitar lanes mapped into the song's
-key. If a Super Game Module is plugged in, its AY-3-8910
-(probed at start-up, register readback on ports $50-$52) is
-used as a second chip: the synth band also plays through it
-with a true low bass, and while the recorded audio plays on
-the PSG DAC the AY adds the chart's bass and drums underneath.
-On a stock console those AY writes are skipped and the
-recording alone plays. SGM RAM is not enabled.
+key. If a Super Game Module is plugged in, the
+synthesised band also plays on its AY-3-8910, with a lower bass.
+With a recording, the recording plays alone, as on any console.
+Keypad `9` in the menu (shown when there's a module) adds drums
+and bass from the chart on the AY. The chart has no bass notes,
+only frets, so that bass is a guess at the song's key and can
+clash. SGM RAM is not enabled.
 
 ## Extras in the package
 
@@ -156,9 +163,12 @@ The built-in demo is an original riff.
   `src/stb_vorbis.inc` with the malloc paths removed (the decoder
   allocates from a PSRAM buffer). minimp3 by lieff (public
   domain / CC0), vendored as `src/minimp3.inc` with its decode
-  scratch made static. DAC level table `src/dac3.h`
-  made by the kit's `tools/mkdac3.py` from levels measured on a
-  real console.
+  scratch made static. DAC level table
+  `src/pcm_table.h` made by `tools/mkpcmtable.py` from levels
+  measured on a real console. The 10,749 Hz sample-stream kernel,
+  resampler and loudness/limiter voicing are the v0.20.0
+  "sound-A" fix, ported onto the .7z/difficulty/guitar work in
+  v0.24.0.
 
 ## License
 
