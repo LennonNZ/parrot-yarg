@@ -1,0 +1,8 @@
+*.CVP
+build/
+build-sim/
+test/user/*.sng
+test/user/*.rb3con
+test/user/*_rb3con
+test/user/Fbs_TdV_Crmll
+test/user/attar-of-roses.zip
