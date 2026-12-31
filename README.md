@@ -172,9 +172,10 @@ The built-in demo is an original riff.
 
 ## License
 
-MIT, see LICENSE. Source: the `src/` folder with this README;
-chart parsing is `src/chart.h`, the game and audio conversion
-are `src/main.c`, the console kernel is `src/kernel.asm`.
+MIT, see LICENSE. Source: https://github.com/LennonNZ/parrot-yarg
+(the `src/` folder with this README; chart parsing is
+`src/chart.h`, the game and audio conversion are `src/main.c`,
+the console kernel is `src/kernel.asm`).
 
 ColecoVision is a trademark of its owner. This plugin isn't
 made or approved by them. It is an unofficial homebrew plugin,
